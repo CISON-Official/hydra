@@ -28,6 +28,7 @@ class CertManager_Admin_UI
         add_action('wp_ajax_cison_update_entry', [$this, 'handle_update_entry']);
         add_action('wp_ajax_cison_bulk_delete_entries', [$this, 'handle_bulk_delete_entries']);
         add_action('wp_ajax_cison_rename_cert_group', [$this, 'handle_rename_cert_group']);
+        add_action('wp_ajax_cison_delete_duplicate_entries', [$this, 'handle_delete_duplicate_entries']);
     }
 
     /* -------------------------------------------------------
@@ -130,6 +131,7 @@ class CertManager_Admin_UI
         $update_entry_nonce = wp_create_nonce('cison_update_entry_nonce');
         $bulk_delete_nonce  = wp_create_nonce('cison_bulk_delete_nonce');
         $rename_group_nonce = wp_create_nonce('cison_rename_group_nonce');
+        $dedupe_nonce       = wp_create_nonce('cison_delete_duplicates_nonce');
 
         $pagination_args = [
             'base'      => add_query_arg(array_merge([
@@ -181,6 +183,10 @@ class CertManager_Admin_UI
 
                 <button id="btn-rename-group" class="button" <?php disabled(empty($cert_names)); ?>>
                     <?php esc_html_e('Rename Certificate Group', 'acmqr'); ?>
+                </button>
+
+                <button id="btn-delete-duplicates" class="button" style="border-color:#d63638;color:#d63638;">
+                    <?php esc_html_e('Delete Duplicates', 'acmqr'); ?>
                 </button>
 
             </div>
@@ -557,6 +563,41 @@ class CertManager_Admin_UI
                 confirmMsg: '<?php echo esc_js(__('This will permanently delete EVERY entry in the registry, including hand-created ones. This cannot be undone. Are you sure?', 'acmqr')); ?>',
             });
 
+            $('#btn-delete-duplicates').on('click', function (e) {
+                e.preventDefault();
+                const btn = $(this);
+                const certName = $('select[name="cert_name_filter"]').val();
+                const confirmMsg = certName
+                    ? '<?php echo esc_js(__('Delete duplicate certificates for the selected type? Duplicates are matched by certificate name + email. The newest entry in each duplicate group is kept.', 'acmqr')); ?>'
+                    : '<?php echo esc_js(__('Delete duplicate certificates across ALL certificate types? Duplicates are matched by certificate name + email. The newest entry in each duplicate group is kept.', 'acmqr')); ?>';
+                if (!window.confirm(confirmMsg)) return;
+
+                btn.prop('disabled', true).text('<?php echo esc_js(__('Deleting duplicates...', 'acmqr')); ?>');
+                setState('pending', '<?php echo esc_js(__('Scanning and removing duplicates...', 'acmqr')); ?>');
+
+                $.post(ajaxurl, {
+                    action: 'cison_delete_duplicate_entries',
+                    nonce: '<?php echo esc_js($dedupe_nonce); ?>',
+                    cert_name: certName
+                })
+                .done(function (response) {
+                    if (response.success) {
+                        setState('success', response.data.message);
+                        if (response.data.deleted > 0) {
+                            window.setTimeout(function () { window.location.reload(); }, 800);
+                        }
+                    } else {
+                        setState('error', (response.data && response.data.message) ? response.data.message : '<?php echo esc_js(__('Duplicate cleanup failed.', 'acmqr')); ?>');
+                    }
+                })
+                .fail(function () {
+                    setState('error', '<?php echo esc_js(__('Request failed. Please try again.', 'acmqr')); ?>');
+                })
+                .always(function () {
+                    btn.prop('disabled', false).text('<?php echo esc_js(__('Delete Duplicates', 'acmqr')); ?>');
+                });
+            });
+
             /* ============================================================
              * Per-row: DELETE
              * ============================================================ */
@@ -839,6 +880,64 @@ class CertManager_Admin_UI
                 'logs'    => ['Security block: insufficient permissions.'],
             ]);
         }
+    }
+
+    /* -------------------------------------------------------
+     * AJAX: delete duplicate entries (by cert name + email)
+     * ----------------------------------------------------- */
+
+    public function handle_delete_duplicate_entries(): void
+    {
+        $this->verify_ajax('cison_delete_duplicates_nonce', 'nonce');
+
+        global $wpdb;
+
+        $cert_name = sanitize_text_field(wp_unslash($_POST['cert_name'] ?? ''));
+
+        $where = "WHERE 1=1";
+        $args = [];
+        if ($cert_name !== '') {
+            $where .= " AND cert_name = %s";
+            $args[] = $cert_name;
+        }
+
+        // Keep the newest record per certificate name + email.
+        $sql = "DELETE d FROM {$this->registry_table} d
+                INNER JOIN (
+                    SELECT LOWER(TRIM(user_email)) AS dup_email, cert_name AS dup_cert_name, MAX(id) AS keep_id
+                    FROM {$this->registry_table}
+                    {$where}
+                    GROUP BY LOWER(TRIM(user_email)), cert_name
+                    HAVING COUNT(*) > 1
+                ) keep ON LOWER(TRIM(d.user_email)) = keep.dup_email AND d.cert_name = keep.dup_cert_name
+                WHERE d.id <> keep.keep_id";
+        if ($cert_name !== '') {
+            $sql .= " AND d.cert_name = %s";
+            $args[] = $cert_name;
+        }
+
+        $prepared = !empty($args) ? $wpdb->prepare($sql, $args) : $sql;
+        $deleted = $wpdb->query($prepared);
+
+        if ($deleted === false) {
+            wp_send_json_error([
+                'message' => __('Duplicate cleanup failed: ', 'acmqr') . $wpdb->last_error,
+            ]);
+        }
+
+        $scope = $cert_name !== ''
+            ? sprintf(__('certificate type "%s"', 'acmqr'), $cert_name)
+            : __('all certificate types', 'acmqr');
+
+        wp_send_json_success([
+            'message' => sprintf(
+                __('Removed %1$d duplicate entr%2$s for %3$s (matched by certificate name + email; newest kept).', 'acmqr'),
+                (int) $deleted,
+                ((int) $deleted === 1 ? 'y' : 'ies'),
+                $scope
+            ),
+            'deleted' => (int) $deleted,
+        ]);
     }
 
     /* -------------------------------------------------------
